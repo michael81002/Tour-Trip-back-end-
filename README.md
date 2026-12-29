@@ -1,159 +1,206 @@
-<<<<<<< HEAD
-# Tanzania Tourism Backend
+# Tanzania Tourism API
 
-This repository is the backend foundation for the Tanzania Tourism application.
+Node.js/Express backend for the privately owned Tanzania tour operator. Firebase
+provides Authentication, Cloud Firestore, and Cloud Storage. Render hosts the
+API.
 
-## Phase 1: Database and RLS
+## Architecture
 
-The first migration creates the PostgreSQL schema, enums, foreign keys, indexes,
-updated-at and status-history triggers, and Row Level Security policies.
+- **Authentication:** Firebase Authentication issues ID tokens. Send each token
+  to the API as `Authorization: Bearer <Firebase-ID-token>`.
+- **Authorization:** Express verifies tokens with Firebase Admin. Admin access
+  requires the server-managed `admin: true` custom claim and a Firebase MFA
+  second-factor claim. Public users cannot change claims.
+- **Database:** Firestore collections use camelCase names. The API uses Firebase
+  Admin and Firestore security rules deny direct client reads/writes; use the API
+  for app data.
+- **Storage:** Firebase Storage holds public content images and private customer
+  avatars. The API validates image MIME type, size, and ownership/admin scope.
+- **Local mode:** `MOCK_BACKEND=true` enables an in-memory data store and
+  `Bearer mock:<uid>:customer` / `Bearer mock:<uid>:admin` tokens only when
+  `NODE_ENV` is not `production`. Mock data is discarded at process restart.
+- **Email, spam checks, payments:** Resend and Turnstile default to mocked/disabled.
+  Payments always return `503` until an approved provider workflow is implemented.
 
-Run it in the Supabase SQL editor or with the Supabase CLI:
+## Firestore data model
 
-```powershell
-supabase db push
-```
+| Collection | Purpose |
+| --- | --- |
+| `profiles`, Firebase Auth custom claims | Customer profile fields and customer/admin roles |
+| `destinations`, `tourPackages`, `packageDestinations`, `packageItineraries` | Published tourism content and package destinations/itineraries |
+| `accommodations`, `blogPosts`, `blogPostDestinations`, `testimonials`, `gallery`, `faqs`, `websiteSettings` | Public site content/settings |
+| `bookings`, `bookingReferences`, `bookingNotes`, `bookingStatusHistory` | Booking requests, unique references, internal notes, status audit |
+| `inquiries`, `customTourRequests`, `requestNotes` | Public contact/custom itinerary submissions and internal notes |
+| `newsletterSubscribers`, `newsletterUnsubscribeTokens` | Consent and one-time unsubscribe state |
+| `payments` | Reserved for future verified transactions; disabled now |
+| `emailLog`, `auditLog`, `submissionRateLimits` | Email attempts, admin audit, and rate limits |
 
-Do not apply migrations to a production project until the project reference and
-environment have been confirmed.
+Documents have generated IDs and `createdAt`/`updatedAt` timestamps where
+applicable. The backend never accepts a price or booking status from a public
+booking request. A booking starts `Pending`; it is not confirmed until an admin
+confirms it. Revenue is derived only from successful payment documents linked to
+confirmed/completed bookings; with payments disabled, no payment revenue is
+reported.
 
-## Missing configuration
+## API outline
 
-- Supabase project reference and environment
-- Supabase publishable and service-role credentials
-- Frontend repository or existing frontend source
-- Email provider credentials
-- Payment provider credentials
-- Configured WhatsApp number
-- First-admin creation decision
+All responses use JSON except the admin CSV download.
 
-## Phase 2: Auth and roles
+### Public
 
-Supabase Auth should be configured with email verification and password recovery
-enabled. The public registration flow must remain a customer registration and
-must never write to `user_roles`.
+- `GET /api/health`
+- `GET /api/content/:collection?page=&limit=&category=&featured=&currency=&search=`
+- `GET /api/content/:collection/:slug`
+- Package search additionally supports `destinationId`, `duration`, `minPrice`,
+  `maxPrice`, and comma-separated `interests`.
+- `POST /api/bookings` (requires `Idempotency-Key`, consent, future date, and one
+  published package or destination)
+- `POST /api/inquiries`
+- `POST /api/custom-tour-requests`
+- `POST /api/newsletter` (requires consent)
+- `POST /api/newsletter/unsubscribe` (one-time email token)
+- `POST /api/payments/webhook` (disabled; returns 503)
 
-Database protection now includes:
+### Authenticated customer
 
-- Automatic customer profile and role creation for verified/new auth users
-- Separate `profiles` and `user_roles` tables
-- A database trigger preventing non-admin role changes
-- Security-definer RPCs for reading/updating only permitted profile fields
-- A database trigger preventing profile email and identity changes
-- An admin role lookup helper
+- `GET /api/profile`, `PATCH /api/profile`
+- `POST /api/profile/avatar`, `DELETE /api/profile/avatar`
+- `GET /api/my/bookings` (only bookings linked to the verified matching email)
 
-Run no SQL role changes until the target auth user exists and its email has been
-verified. The first admin must be created through the trusted Supabase SQL Editor
-by an environment owner:
+Firebase Auth registration, email verification, sign-in, sign-out, and password
+reset use Firebase's client Auth SDK. Admins must enroll in Firebase MFA.
 
-```sql
-update public.user_roles
-set role = 'admin'
-where user_id = '<verified-auth-user-uuid>';
-```
+### Admin (verified Firebase ID token + admin claim + MFA)
 
-Admin login protection must also enforce MFA in the frontend and dashboard
-session configuration. MFA provider configuration is not possible until the real
-Supabase project and credentials are available.
+- `GET /api/admin/bookings?search=&status=&travelDate=&page=&limit=`
+- `GET /api/admin/bookings/:id` (details, internal notes, status history)
+- `PATCH /api/admin/bookings/:id/status`
+- `POST /api/admin/bookings/:id/notes`
+- `GET /api/admin/records/:collection`
+- `PATCH /api/admin/records/:collection/:id`
+- `POST /api/admin/records/:collection/:id/notes`
+- `POST/PATCH/DELETE /api/admin/content/:collection[/:id]`
+- `GET /api/admin/stats`
+- `GET /api/admin/bookings.csv`
+- `POST/DELETE /api/admin/uploads/:bucket`
 
-## Phase 3: Public content, search, and storage
+Status transitions are enforced server-side. CSV output neutralizes formula
+prefixes. Prefer unpublishing content rather than deleting records referenced by
+bookings.
 
-The public search Edge Function is available at `public-search` and supports:
+## Local development
 
-- `category`
-- `destination`
-- `duration`
-- `min_price`
-- `max_price`
-- `currency`
-- `interests`
-- `featured`
-- `page`
-- `limit`
-
-Responses use `{ data, pagination }` with server-side pagination. CORS is restricted
-by the `ALLOWED_ORIGIN` Edge Function environment variable.
-
-Public image buckets allow anonymous reads and admin writes. Customer avatars are
-private and restricted to the authenticated owner. The `upload-image` Edge Function
-validates authentication, role, MIME type, file size, bucket, and safe paths.
-
-## Phase 4: Submissions and email
-
-Public submissions use dedicated Edge Functions:
-
-- `submit-booking`
-- `submit-inquiry`
-- `submit-custom-request`
-- `newsletter-subscribe`
-
-These functions use server-only credentials, durable IP/email rate limits,
-honeypot and optional Cloudflare Turnstile spam checks, input validation,
-published-record checks, Dar es Salaam future-date checks, server-side package
-estimates, idempotency keys, and email audit logging. Failed email delivery does
-not remove a saved booking or request.
-
-## First-admin bootstrap
-
-Public registration always creates a `customer` role. To create the first admin,
-after the target user has registered, set the role manually by a privileged
-Supabase SQL Editor identity:
-
-```sql
-update public.user_roles
-set role = 'admin'
-where user_id = '<verified-auth-user-uuid>';
-```
-
-## Local development defaults
-
-- `PUBLIC_APP_URL=http://localhost:3000`
-- `ALLOWED_ORIGIN=http://localhost:3000`
-- `MOCK_RESEND=true`
-- `MOCK_TURNSTILE=true`
-- Resend, Turnstile, and payments remain disabled until explicitly configured
-
-Mock email delivery writes `Mock Sent` entries to `email_log` and never calls
-the provider.
-
-## Phase 5: Dashboard and customer history
-
-The scaffold includes:
-
-- `customer-bookings`: authenticated customer booking history
-- `admin-bookings`: admin search and status updates
-- `admin-statistics`: admin summary counts and status distribution
-- `export-csv`: formula-injection-safe admin booking export
-- `update_booking_status_by_admin`: database-enforced admin and transition check
-
-Customer RPC output excludes booking ownership fields and internal notes.
-
-## Payment status
-
-Payments are intentionally disabled. `payment-webhook` always returns `503`.
-No payment provider, secret, or merchant credential is required for local
-development.
-
-## Backup and restore
-
-Before launch, document the Supabase plan's Database, PITR, and Storage backup
-coverage. Test one restore in a non-production project, including at least one
-database row and one Storage object. Keep a restore runbook for database
-migrations and bucket objects.
-
-## Local validation
-
-Run helper tests with Deno when available:
+Requirements: Node.js 20+ and npm.
 
 ```powershell
-deno test supabase/functions/_shared/submission_test.ts
+npm install
+Copy-Item .env.example .env
+npm run dev
 ```
 
-Apply migrations only after a target project is supplied:
+The API listens on `http://localhost:10000`; the default allowed browser origin
+and public app URL are `http://localhost:3000`. Health check:
 
 ```powershell
-supabase db push
+Invoke-RestMethod http://localhost:10000/api/health
 ```
-=======
-# Tour-Trip-B
->>>>>>> 8314f724aee2ed21b816cc56a6aeaf2e48187a14
+
+In local mock mode, use a test header such as:
+
+```text
+Authorization: Bearer mock:local-customer:customer
+```
+
+For admin route testing use `Bearer mock:local-admin:admin`. This shortcut is
+rejected whenever `NODE_ENV=production`.
+
+## Firebase setup
+
+1. Create a Firebase project and enable Firebase Authentication (email/password
+   and email verification), Firestore, and Storage.
+2. Provide Firebase Admin credentials locally using a service-account JSON file
+   via `GOOGLE_APPLICATION_CREDENTIALS`, or set
+   `FIREBASE_SERVICE_ACCOUNT_BASE64` to a base64-encoded service-account JSON.
+   Never commit either credential.
+3. Set `FIREBASE_PROJECT_ID` and `FIREBASE_STORAGE_BUCKET`.
+4. Deploy rules from this repository with Firebase CLI:
+
+   ```powershell
+   firebase deploy --only firestore:rules,firestore:indexes,storage
+   ```
+
+5. Firestore rules deny direct client access to app data. Firebase Auth client
+   operations are separate; the frontend calls this API for profile/content/
+   booking data. Firebase Admin bypasses Firestore and Storage rules by design.
+
+### First admin (one-time bootstrap)
+
+Register the intended staff account through Firebase Auth, verify its email, and
+enroll it in MFA. Then run the bootstrap from a trusted machine with Admin
+credentials and the UID of that account:
+
+```powershell
+$env:FIRST_ADMIN_UID = "verified-firebase-auth-uid"
+npm run set-first-admin
+```
+
+The script refuses to grant another account admin if an admin already exists.
+The API derives admin authorization from the verified Firebase ID token claim;
+the browser cannot assign its own claim.
+
+## Email, Turnstile, and payments
+
+- Default `MOCK_RESEND=true` records `Mock Sent` in `emailLog`, with no network
+  request. To enable later, configure `RESEND_API_KEY`, `EMAIL_FROM`, then
+  deliberately set `MOCK_RESEND=false`. Live delivery retries up to three times
+  and records the final status/attempt count; submission records are persisted
+  before email is attempted.
+- Default `MOCK_TURNSTILE=true` skips external verification. To enable later,
+  configure `TURNSTILE_SECRET_KEY` and set `MOCK_TURNSTILE=false`.
+- `PAYMENTS_ENABLED=false`. Payment provider integration and webhook verification
+  are intentionally not implemented or enabled.
+
+## Render deployment
+
+1. Push this repository to the Git provider and create a **Web Service** on
+   Render from it.
+2. Select the Node runtime, set **Build Command** to `npm install && npm run build`,
+   and **Start Command** to `npm start`. Render injects `PORT`.
+3. Set `NODE_ENV=production`, `MOCK_BACKEND=false`,
+   `PUBLIC_APP_URL=https://<your-frontend-host>`,
+   `ALLOWED_ORIGIN=https://<your-frontend-host>`, `FIREBASE_PROJECT_ID`, and
+   `FIREBASE_STORAGE_BUCKET`.
+4. Add `FIREBASE_SERVICE_ACCOUNT_BASE64` as a secret environment variable in
+   Render. Use a least-privilege service account for Auth user lookup, Firestore,
+   and Storage. Never put Admin credentials in frontend variables.
+5. Keep `MOCK_RESEND=true`, `MOCK_TURNSTILE=true`, and
+   `PAYMENTS_ENABLED=false` until those services are explicitly configured and
+   approved.
+6. Configure Render health check path `/api/health`, deploy, then verify the
+   health response reports `backend: "firebase"`.
+7. Configure Firebase Auth authorized domains and the frontend's Firebase web
+   configuration. The frontend Firebase web config is public client configuration;
+   the Admin service account remains server-side.
+
+## Backup, restore, and privacy
+
+Firebase backup, point-in-time recovery, export, and Storage object coverage
+depend on the selected Google Cloud/Firebase plan and enabled services. Confirm
+the current project's actual retention and billing configuration in Firebase /
+Google Cloud before launch; this scaffold does not claim that backups are
+configured. Test restoring a Firestore export and a Storage object into a
+non-production project before launch. Apply applicable Tanzanian data protection
+requirements, document retention/consent, and restrict service account access.
+
+## Tests and current limitations
+
+Run:
+
+```powershell
+npm test
+npm run build
+```
+
+The local in-memory mock is for API wiring and validation only; it is not
+persistent and is not suitable for deployment. Firebase emulator integration
+tests and live Firebase/Render verification require project configuration.
