@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Tanzania Tourism Backend
 
 This repository is the backend foundation for the Tanzania Tourism application.
@@ -153,3 +154,6 @@ Apply migrations only after a target project is supplied:
 ```powershell
 supabase db push
 ```
+=======
+# Tour-Trip-B
+>>>>>>> 8314f724aee2ed21b816cc56a6aeaf2e48187a14
